@@ -1387,6 +1387,7 @@ export function prepareGroupShortTermContext(
         excludeGroupSessionId?: string;
         excludeOfflineSessionId?: string;
         includeNativeToolHistory?: boolean;
+        tokenBudgetOverride?: number;
         excludeEntryIds?:string[];
         timeAware?: boolean;
         promptTimestampOptions?: PromptTimestampOptions;
@@ -1433,7 +1434,7 @@ export function prepareGroupShortTermContext(
     ].sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     const wbActivationContext = activationPool.slice(-10).map(item => item.content).join("\n");
 
-    const budget = memConfig.shortTermTokenBudget;
+    const budget = options?.tokenBudgetOverride ?? memConfig.shortTermTokenBudget;
 
     const raw: { tag: string; order: number; entries: NativeTimelineEntry[] }[] = [];
 

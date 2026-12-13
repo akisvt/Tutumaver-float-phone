@@ -139,6 +139,8 @@ export type NativeToolCallRecord = { id: string; name: string; args: Record<stri
 export type NativeToolResultRecord = { toolCallId: string; name: string; content: string };
 
 export type ChatMessage = {
+    /** Ephemeral prompt input; ordinary stored history never carries this flag. */
+    offlineCurrentInput?: true;
     faceToFaceMode?: true;
     faceToFaceKind?: "speech" | "action";
     id: string;

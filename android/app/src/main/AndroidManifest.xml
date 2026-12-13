@@ -3,6 +3,7 @@
 
     <application
         android:allowBackup="false"
+        android:usesCleartextTraffic="true"
         android:icon="@drawable/float_icon"
         android:label="@string/app_name"
         android:roundIcon="@drawable/float_icon"

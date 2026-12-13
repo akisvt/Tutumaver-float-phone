@@ -1,4 +1,5 @@
 import { recordErrorDiagnostic } from "./error-diagnostics";
+import { splitOfflineInput, offlineHistoryBudget, isCurrentOfflineInput, getOfflineInputRequirement, protectOfflineInputRequest } from "./offline-input-integrity";
 import {nativeOnlineVoice} from './native-online-voice';
 import {imagePromptLanguageInstruction} from './image-prompt-language';
 import { MUSIC_SHARE_FORMAT_INSTRUCTION } from "./music-share-format";
@@ -562,6 +563,7 @@ export function appendEmptyGenerateGuardMessage(
     history: ChatMessage[],
 ): void {
     if (!shouldApplyEmptyGenerateGuard(config)) return;
+    if (history.some(message => message.role === "user" && message.offlineCurrentInput === true)) return;
 
     // 判定用户这次是否真的输入了新消息：看原始对话 history 的末尾，而不是组装后的 messages。
     // 原因：预设里 role=assistant 的条目（例如「模型输出格式」放在 chatHistory 标记之后）会以
@@ -884,6 +886,7 @@ export async function sendLLMStreamRequest(
     },
     callbacks?: ChatCompletionStreamCallbacks,
 ): Promise<ChatCompletionStreamResult> {
+    const requiredOfflineInput = getOfflineInputRequirement(messages);
     const pluginPurpose = options?.appId ?? "chat";
 
     const phoneOwner = pluginPurpose === "chat" ? (options?.debugSessionId ? loadChatSessions().find(x=>x.id===options.debugSessionId&&!x.isGroup)?.contactId : loadCharacters().find(x=>x.name===meta?.characterName)?.id) : undefined;
@@ -903,7 +906,7 @@ export async function sendLLMStreamRequest(
         },
     } : undefined;
     const requestMessages = toLlmRequestMessages(worldlineMessages);
-    const request = buildProviderRequest(config, effectivePreset, requestMessages, { stream: true });
+    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages, { stream: true }), requiredOfflineInput);
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion", actualRequest: true });
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
@@ -1009,6 +1012,7 @@ export async function sendLLMRequest(
         
     },
 ): Promise<string> {
+    const requiredOfflineInput = getOfflineInputRequirement(messages);
     const pluginPurpose = options?.appId ?? "chat";
 
     const phoneOwner = pluginPurpose === "chat" ? (options?.debugSessionId ? loadChatSessions().find(x=>x.id===options.debugSessionId&&!x.isGroup)?.contactId : loadCharacters().find(x=>x.name===meta?.characterName)?.id) : undefined;
@@ -1019,7 +1023,7 @@ export async function sendLLMRequest(
     const worldlineContext = ("skipWorldline" in (options||{}) && (options as {skipWorldline?:boolean})?.skipWorldline) ? "" : worldlineContextForApp(pluginPurpose, { beforeTimestamp: (options as {beforeTimestamp?: string})?.beforeTimestamp, publicEvents: true, focusText: afterPlugins.messages.map(m => typeof m.content === "string" ? m.content : "").join("\n").slice(-3000) });
     const worldlineMessages = worldlineContext ? [{ role: "system" as const, content: worldlineContext }, ...afterPlugins.messages] : afterPlugins.messages;
     const requestMessages = toLlmRequestMessages(worldlineMessages);
-    const request = buildProviderRequest(config, effectivePreset, requestMessages);
+    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages), requiredOfflineInput);
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion", actualRequest: true });
     const requestBodyJson = JSON.stringify(request.body);
     const requestBodySize = requestBodyJson.length;
@@ -2042,24 +2046,30 @@ export async function buildChatPromptMessages(
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
+    const { history: budgetedHistory, currentInput } = splitOfflineInput(historyForPrompt);
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
-        history: historyForPrompt,
+        history: budgetedHistory,
+        tokenBudgetOverride: currentInput.length ? offlineHistoryBudget(memConfig.shortTermTokenBudget, currentInput) : undefined,
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
         excludeOfflineSessionId: options?.excludeOfflineSessionId,
         excludeEntryIds: options?.excludeRecentEntryIds,
         promptTimestampOptions,
     });
-    const promptHistory = applyVisionImagePromptLimit(
-        truncatedHistory.map(msg => ({ ...msg })),
+    const preparedHistory = applyVisionImagePromptLimit(
+        [...truncatedHistory, ...currentInput].map(msg => ({ ...msg })),
         resolveVisionImagePromptLimit(session),
     );
 
-    if (config.enableImageRecognition) {
-        for (const msg of promptHistory) {
+    for (const msg of preparedHistory) {
+        if (config.enableImageRecognition) {
             await prepareVisionPromptImageMessage(msg);
         }
+        if (isCurrentOfflineInput(msg) && msg.mediaType === "image" && (!config.enableImageRecognition || !msg.mediaUrl)) {
+            throw new ChatEngineError("本轮互动图片未能完整读取，未发送请求，请重新添加图片或检查识图设置");
+        }
     }
+    const { history: promptHistory, currentInput: preparedCurrentInput } = splitOfflineInput(preparedHistory);
 
     const [memResults, coreResults, musicLocal, musicCloud] = await Promise.all([
         retrieveMemoriesForPrompt(character.id, `本轮用户问题：${[...historyForPrompt].reverse().find(m => m.role === "user")?.content || ""}\n近期背景：${wbActivationContext}`, memConfig).catch(() => null),
@@ -2099,6 +2109,7 @@ export async function buildChatPromptMessages(
         
         character,
         history: promptHistory,
+        currentInput: preparedCurrentInput,
         preset,
         worldBooks,
         regexes,
@@ -2393,12 +2404,13 @@ export async function generateOfflineChatCompletion(
     // 会话里关了「摘要自动补提」就不再多发这一次请求：漏了就漏了，只调一次 API
     const MAX_SUMMARY_RETRY = sceneMode || session.offlineSummaryRetry === false ? 0 : 2;
     const lastUserMessage = [...llmMessages].reverse().find(m => m.role === "user");
+    const currentUserMessages = llmMessages.filter(message => message.role === "user" && message._debugMeta?.marker?.includes("Current Offline Input ["));
     for (let attempt = 0; attempt < MAX_SUMMARY_RETRY; attempt += 1) {
         if (parsed.summary.trim()) break;
         if (!parsed.content.trim() && !rawOutput.trim()) break; // 连正文都没有，补提没有意义
         const retryMessages: LLMMessage[] = [
             ...(llmMessages[0]?.role === "system" ? [llmMessages[0]] : []),
-            ...(lastUserMessage ? [lastUserMessage] : []),
+            ...(currentUserMessages.length ? currentUserMessages : lastUserMessage ? [lastUserMessage] : []),
             { role: "assistant", content: rawOutput },
             {
                 role: "user",
@@ -2407,7 +2419,8 @@ export async function generateOfflineChatCompletion(
         ];
         throwIfAborted(options?.signal);
         // 补提请求不带 onReasoning：避免用补提请求的思维链覆盖主请求已累积的完整思维链
-        const retryRaw = stripPresetTexts(await sendLLMRequest(config, preset, retryMessages, regexes, meta, { ...requestOptions, onReasoning: undefined }), preset);
+        // A summary is a separate auxiliary task, not a replay of the main input contract.
+        const retryRaw = stripPresetTexts(await sendLLMRequest(config, preset, retryMessages.map(message => ({ ...message, _debugMeta: undefined })), regexes, meta, { ...requestOptions, onReasoning: undefined }), preset);
         const retried = parseOfflineResponse(retryRaw, summaryTag);
         if (retried.summary.trim()) {
             parsed = { ...parsed, summary: retried.summary.trim() };

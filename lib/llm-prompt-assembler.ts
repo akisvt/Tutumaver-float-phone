@@ -1,4 +1,5 @@
 import { pruneSummarizedRaw } from "./memory-raw-retention";
+import { recordOfflineInputRequirement, type OfflineInputRequirement } from "./offline-input-integrity";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
 import { activeLivePrompt, isLiveInteractionApp } from "./live-activity";
@@ -47,6 +48,7 @@ export type LLMMessage = {
     toolCallId?: string;
     name?: string;
     _debugMeta?: {
+        offlineInput?: OfflineInputRequirement;
         marker?: string;
         depth?: number;
         order?: number;
@@ -58,6 +60,8 @@ export type LLMMessage = {
 export interface AssemblerInput {
     character: Character;
     history: ChatMessage[];
+    /** Required request input, outside history switches, truncation and summary coverage. */
+    currentInput?: ChatMessage[];
     preset: PresetConfig | null;
     worldBooks: WorldBookConfig[];
     regexes: RegexConfig[];
@@ -151,6 +155,9 @@ export interface AssemblerInput {
 }
 
 type PromptBlock = {
+    currentInput?: boolean;
+    currentInputPrefix?: string;
+    currentInputTimestamp?: string;
     text: string;
     role: LLMMessageRole;
     depth: number;
@@ -166,6 +173,24 @@ type PromptBlock = {
     toolCallId?: string;
     toolName?: string;
 };
+
+function pushCurrentOfflineInputBlocks(blocks: PromptBlock[], currentInput: ChatMessage[] = [], visionEnabled: boolean, timeAware: boolean, timestampOptions?: PromptTimestampOptions, group = false): void {
+    currentInput.forEach((message, index) => {
+        if (!message.offlineCurrentInput || message.role !== "user") throw new Error("线下本轮输入来源无效，请重试");
+        const imageUrl = visionEnabled ? getPromptVisionImageUrl(message) : undefined;
+        if (message.mediaType === "image" && !imageUrl) throw new Error("本轮互动图片不可用，未发送请求，请重新添加图片或检查识图设置");
+        const body = imageUrl ? formatPhotoDirective(message, group ? getAnnotatedSenderPrefix(message.content, message) : "") : message.content;
+        const timestamp = timeAware && message.createdAt ? formatChatTimestamp(message.createdAt, timestampOptions) : "";
+        blocks.push({
+            text: timestamp ? `${timestamp}\n${body}` : body,
+            role: "user", depth: 0, order: -1000 + index,
+            marker: `Current Offline Input [${message.id}]`,
+            fromHistory: true, currentInput: true, imageUrl,
+            currentInputPrefix: group ? getAnnotatedSenderPrefix(body, message) : undefined,
+            currentInputTimestamp: timestamp,
+        });
+    });
+}
 
 
 function resolveHistoryPromptRole(msg: ChatMessage): Exclude<LLMMessageRole, "tool"> {
@@ -1083,6 +1108,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     }
 
     // --- Sort: depth descending, then order ascending ---
+    pushCurrentOfflineInputBlocks(blocks, input.currentInput, input.enableVision === true, timeAware, promptTimestampOptions);
     blocks.sort((a, b) => {
         if (b.depth !== a.depth) return b.depth - a.depth;
         return a.order - b.order;
@@ -1091,11 +1117,20 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // --- Aggregate into final LLM messages ---
     // 走预设时只合并相邻的历史消息：预设条目本来就靠 role 交替表达结构，不能合。
     const finalPayload: LLMMessage[] = [];
+    const requiredInputTexts: string[] = [], requiredInputImages: string[] = [];
     blocks.forEach(b => {
         const inputCtx: RegexContext = b.fromHistory
-            ? { depth: b.depth, activeTags, history: true }
+            ? { depth: b.currentInput ? 1 : b.depth, activeTags, history: true }
             : { activeTags };
         const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
+        if (b.currentInput) {
+            let inputBody = b.currentInputTimestamp && processedText.startsWith(b.currentInputTimestamp)
+                ? processedText.slice(b.currentInputTimestamp.length).trimStart() : processedText;
+            if (b.currentInputPrefix && inputBody.startsWith(b.currentInputPrefix)) inputBody = inputBody.slice(b.currentInputPrefix.length);
+            if (b.text.trim() && !inputBody.trim()) throw new Error("输入正则清空了本轮线下消息，未发送请求，请检查正则后重试");
+            if (processedText) requiredInputTexts.push(processedText);
+            if (b.imageUrl) requiredInputImages.push(b.imageUrl);
+        }
         const carriesNativeToolData = b.role === "tool" || Boolean(b.toolCalls?.length);
 
         const canMerge = preset
@@ -1183,6 +1218,7 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             events: historyInjectionEnabled ? (input.unifiedRecentItems || []).flatMap(item => item.kind === "event" ? [{id: item.entryId, source: item.sourceApp, keys: item.sourceKeys, knownBy: item.knownByCharacterIds}] : []) : [],
             historyIds: historyInjectionEnabled ? (hasRawTimeline ? (input.unifiedRecentItems || []).flatMap(i => i.kind === 'history' && history[i.historyIndex] ? [history[i.historyIndex].id] : []) : history.map(m => m.id)) : [] } };
     if(isLiveInteractionApp(appId,activeTags)){const live=activeLivePrompt(character.id);if(live)finalPayload.push({role:"system",content:live,_debugMeta:{marker:"active_live"}});}
+    recordOfflineInputRequirement(finalPayload, requiredInputTexts, requiredInputImages);
     return finalPayload;
 }
 
@@ -1654,6 +1690,7 @@ export interface GroupMemberData {
 export interface GroupAssemblerInput {
     members: GroupMemberData[];
     history: ChatMessage[];
+    currentInput?: ChatMessage[];
     preset: PresetConfig | null;
     regexes: RegexConfig[];
     appTags?: string[];
@@ -2290,6 +2327,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     }
 
     // Sort: depth descending, then order ascending
+    pushCurrentOfflineInputBlocks(blocks, input.currentInput, input.enableVision === true, timeAware, groupPromptTimestampOptions, true);
     blocks.sort((a, b) => {
         if (b.depth !== a.depth) return b.depth - a.depth;
         return a.order - b.order;
@@ -2297,11 +2335,20 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
 
     // Aggregate into final LLM messages
     const finalPayload: LLMMessage[] = [];
+    const requiredInputTexts: string[] = [], requiredInputImages: string[] = [];
     blocks.forEach(b => {
         const inputCtx: RegexContext = b.fromHistory
-            ? { depth: b.depth, activeTags, history: true }
+            ? { depth: b.currentInput ? 1 : b.depth, activeTags, history: true }
             : { activeTags };
         const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
+        if (b.currentInput) {
+            let inputBody = b.currentInputTimestamp && processedText.startsWith(b.currentInputTimestamp)
+                ? processedText.slice(b.currentInputTimestamp.length).trimStart() : processedText;
+            if (b.currentInputPrefix && inputBody.startsWith(b.currentInputPrefix)) inputBody = inputBody.slice(b.currentInputPrefix.length);
+            if (b.text.trim() && !inputBody.trim()) throw new Error("输入正则清空了本轮线下消息，未发送请求，请检查正则后重试");
+            if (processedText) requiredInputTexts.push(processedText);
+            if (b.imageUrl) requiredInputImages.push(b.imageUrl);
+        }
         const carriesNativeToolData = b.role === "tool" || Boolean(b.toolCalls?.length);
 
         const canMerge = b.fromHistory && finalPayload.length > 0 &&
@@ -2376,6 +2423,7 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             events: historyInjectionEnabled ? (input.unifiedRecentItems || []).flatMap(item => item.kind === "event" ? [{id: item.entryId, source: item.sourceApp, keys: item.sourceKeys, knownBy: item.knownByCharacterIds}] : []) : [],
             historyIds: historyInjectionEnabled ? (hasRawTimeline ? (input.unifiedRecentItems || []).flatMap(i => i.kind === 'history' && history[i.historyIndex] ? [history[i.historyIndex].id] : []) : history.map(m => m.id)) : [] } };
     if(isLiveInteractionApp("group_chat",activeTags)){const live=members.map(m=>{const context=activeLivePrompt(m.character.id);return context?m.character.name+"（只供该成员本人使用）："+context:"";}).filter(Boolean).join("\n");if(live)finalPayload.push({role:"system",content:live+"\n其他群成员不能自动知道他人未公开的现场内容。",_debugMeta:{marker:"active_live"}});}
+    recordOfflineInputRequirement(finalPayload, requiredInputTexts, requiredInputImages);
     return finalPayload;
 }
 

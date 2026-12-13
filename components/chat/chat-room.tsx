@@ -4669,7 +4669,9 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
             } catch (error: any) {
                 if (!isCurrentOfflineRun() || isAbortLikeError(error)) return;
-                offlineTextInputRef.current?.setText(currentText);
+                // The composer clears accepted text after this handler returns. Defer recovery
+                // so even a synchronous prompt-build failure cannot clear the restored draft.
+                void Promise.resolve().then(() => offlineTextInputRef.current?.restoreIfEmpty(currentText));
                 showChatToast(`线下生成失败: ${error?.message || String(error)}`, 3000);
             } finally {
                 if (!finishOfflineGenerationRun(session.id, offlineRunId)) return;
@@ -4748,14 +4750,16 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         const index = turns.findIndex(turn => turn.id === turnId);
         if (index < 0) return;
         const target = turns[index];
-        if (!target.userContent.trim() && !session.isSpectator && index === 0) { showChatToast("本轮没有输入或前文可供重回"); return; }
+        // Later-added reference pictures do not become facts known at the original turn.
+        const retryImage = [target.userImage, target.assistantImage].find(image => image && !image.futureOnly && image.usage !== "decoration");
+        if (!target.userContent.trim() && !retryImage && !session.isSpectator && index === 0) { showChatToast("本轮没有输入或前文可供重回"); return; }
         ensureChatOfflineScene(session.id, session.contactId);
         const fingerprint = JSON.stringify(turns);
         const versionFingerprint = JSON.stringify(loadChatOfflineReplyVersionSets(session.id)[turnId] || null);
         cancelFollowUp(session.id); setActiveOfflineTarget(null); setIsOfflineGenerating(true);
         const run = createOfflineGenerationRun(session.id);
         try {
-            const history = buildOfflinePromptHistory(turns.slice(0,index), target.userContent);
+            const history = buildOfflinePromptHistory(turns.slice(0,index), target.userContent, retryImage);
             if (turns.length > index + 1) history.push({id: 'offline_retry_fixed',sessionId:session.id,role:'system',status:'sent',createdAt:target.createdAt,content:'只重写指定的当前轮。后续已保留内容仅用于保持动作和结果衔接，不能泄露其他角色心理或秘密：'+JSON.stringify(turns.slice(index+1).map(t=>({user:t.userContent,assistant:t.assistantContent})))});
             const result = session.isGroup ? await generateGroupOfflineChatCompletion(session,history,{signal:run.controller.signal}) : await generateOfflineChatCompletion(session,history,{signal:run.controller.signal});
             if (!isOfflineGenerationRunActive(session.id,run.runId)) return;

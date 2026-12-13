@@ -1,5 +1,6 @@
 import type { LLMContentPart, LLMMessage } from "./llm-prompt-assembler";
 import type { ApiConfig, PresetConfig } from "./settings-types";
+import type { OfflineInputRequirement } from "./offline-input-integrity";
 import {
     buildChatCompletionsUrl,
     buildRequestHeaders,
@@ -34,6 +35,8 @@ export type LlmRequestMessage =
     | { role: "tool"; content: string; name: string; toolCallId: string; marker?: string };
 
 export type LlmRequestPayload = {
+    /** Local integrity metadata, never serialized into the provider body or headers. */
+    offlineInputRequirement?: OfflineInputRequirement;
     url: string;
     headers: Record<string, string>;
     body: Record<string, unknown>;
